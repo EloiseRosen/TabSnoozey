@@ -1,117 +1,161 @@
 import { findNextWeeklyOccurrence, findNextMonthlyOccurrence } from  '../../timeUtils'
 
-chrome.alarms.onAlarm.addListener(async (alarm) => { // listen for alarms
-  if (alarm.name.startsWith('snoozedTab_')) {
-    try {
-      const snoozeId = alarm.name;
-  
-      const result = await chrome.storage.local.get(snoozeId);
-      const snoozeInfo = result[snoozeId];
-  
-      if (snoozeInfo && snoozeInfo.url) { 
-        // if this is part of a recurring schedule, check if the recurring schedule still exists
-        if (snoozeInfo.recurringId) {
-          // check if the recurring schedule exists
-          const recurringResult = await chrome.storage.local.get(snoozeInfo.recurringId);
-          const recurringInfo = recurringResult[snoozeInfo.recurringId];
-          
-          if (!recurringInfo) { // the recurring schedule has been deleted; don't reopen the tab
-            await chrome.storage.local.remove(snoozeId);
-            return;
-          }
-          
-          // schedule the next occurrence since this is a recurring snooze
-          await scheduleNextRecurrence(snoozeInfo.recurringId);
-        }
-        
-        // atomically claim this snooze (prevent duplicate opens if catch-up runs at the same time)
-        const claimed = await claimSnoozeOnce(snoozeId);
-        if (claimed && claimed.url) {
-          // reopen the tab
-          await chrome.tabs.create({ url: claimed.url, active: false });
-        }
-      }
-    } catch (error) {
-      console.error('error handling snoozed tab alarm:', error);
-    }
-  }
-});
+const SNOOZED_PREFIX   = 'snoozedTab_';
+const RECURRING_PREFIX = 'recurringSnooze_';
 
 /**
- * Schedule the next occurrence of a recurring snooze (not needed for one-off snoozes).
+ * Run background tasks one at a time, in the order their events arrived.
+ * When Chrome starts after a snooze was due, its alarm (if it survived the restart)
+ * can fire while the startup catch-up is running, and an update can add an
+ * onInstalled catch-up too. Each task reads storage and then writes it, so if they
+ * overlapped, more than one could see the same snooze and open its tab.
  */
-async function scheduleNextRecurrence(recurringId) {
+let taskQueue = Promise.resolve();
+function runExclusive(task) {
+  const result = taskQueue.then(task);
+  taskQueue = result.catch(() => {});
+  return result;
+}
+
+chrome.alarms.onAlarm.addListener((alarm) => runExclusive(() => handleAlarm(alarm)));
+chrome.runtime.onStartup.addListener(() => runExclusive(rehydrateAlarmsAndCatchUp));
+chrome.runtime.onInstalled.addListener(() => runExclusive(rehydrateAlarmsAndCatchUp));
+
+/**
+ * A snooze's alarm went off: reopen its tab, and for a recurring snooze, schedule
+ * the next occurrence.
+ */
+async function handleAlarm(alarm) {
+  if (!alarm.name.startsWith(SNOOZED_PREFIX)) {
+    return;
+  }
   try {
-    // get the recurrence config for this recurring snooze
-    const result = await chrome.storage.local.get(recurringId);
-    const recurringInfo = result[recurringId];
-    
-    // check if the recurring schedule exists
-    if (!recurringInfo) {
-      console.log(`recurring schedule ${recurringId} no longer exists.`);
-      return; // The recurring schedule has been deleted
-    }
-    
-    const config = recurringInfo.config;
-    const [hour, minute] = config.time.split(':').map(Number);
-    let nextOccurrence;
-    
-    if (config.type === 'WEEKLY') {
-      nextOccurrence = findNextWeeklyOccurrence(config.days, hour, minute);
-      if (!nextOccurrence) {
-        console.error('failed to calculate weekly recurrence');
-        return;
-      }
-    } else if (config.type === 'MONTHLY') {
-      nextOccurrence = findNextMonthlyOccurrence(config.day, hour, minute);
-    }
-    if (!nextOccurrence) {
-      console.error('failed to calculate monthly recurrence');
+    const snoozeId = alarm.name;
+    const result = await chrome.storage.local.get(snoozeId);
+    const snoozeInfo = result[snoozeId];
+    if (!snoozeInfo || !snoozeInfo.url) {
       return;
     }
-    
-    // update the recurring info with the next occurrence
-    recurringInfo.nextOccurrence = nextOccurrence.getTime();
-    await chrome.storage.local.set({ [recurringId]: recurringInfo });
-    
-    // before creating a new snooze for this occurrence, check if one already exists
-    const allItems = await chrome.storage.local.get(null);
-    let existingSnoozeId = null;
-    for (const [key, val] of Object.entries(allItems)) {
-      if (key.startsWith('snoozedTab_') && val.recurringId === recurringId && val.reopenAt === nextOccurrence.getTime()) {
-        existingSnoozeId = key;
-        break;
+
+    // if this is part of a recurring schedule, check if the recurring schedule still exists
+    if (snoozeInfo.recurringId) {
+      const recurringResult = await chrome.storage.local.get(snoozeInfo.recurringId);
+      if (!recurringResult[snoozeInfo.recurringId]) { // the recurring schedule has been deleted; don't reopen the tab
+        await chrome.storage.local.remove(snoozeId);
+        return;
       }
     }
 
-    if (existingSnoozeId) {
-      // ensure this snooze's alarm exists
-      const alarm = await chrome.alarms.get(existingSnoozeId);
-      if (!alarm) {
-        chrome.alarms.create(existingSnoozeId, { when: nextOccurrence.getTime() });
-      }
-    } else {
-      // create a new snooze for this occurrence
-      const snoozeId = `snoozedTab_${crypto.randomUUID()}`;
-      const snoozeInfo = {
-        url: recurringInfo.url,
-        title: recurringInfo.title,
-        reopenAt: nextOccurrence.getTime(),
-        recurringId: recurringId
-      };
-      await chrome.storage.local.set({ [snoozeId]: snoozeInfo });
-      
-      // create alarm for this occurrence
-      chrome.alarms.create(snoozeId, { when: nextOccurrence.getTime() });
+    const claimed = await claimSnoozeOnce(snoozeId);
+    if (!claimed) {
+      return; // already handled, e.g. by the startup catch-up
     }
-    
+    await openTab(claimed.url);
+
+    if (claimed.recurringId) {
+      await scheduleNextRecurrence(claimed.recurringId);
+    }
   } catch (error) {
-    console.error('error scheduling next ocurrence of recurring snooze:', error);
+    console.error('error handling snoozed tab alarm:', error);
   }
 }
 
 /**
- * Atomically claim a snoozed tab so it can be opened only once.
+ * Open a snoozed tab in the background. An error is logged rather than thrown, so a
+ * recurring schedule still moves on to its next occurrence.
+ */
+async function openTab(url) {
+  try {
+    await chrome.tabs.create({ url, active: false });
+  } catch (error) {
+    console.error('error reopening tab:', url, error);
+  }
+}
+
+/**
+ * Return the Date of the next occurrence of a recurring schedule, or null if it can't
+ * be calculated.
+ */
+function findNextOccurrence(config) {
+  const [hour, minute] = config.time.split(':').map(Number);
+  if (config.type === 'WEEKLY') {
+    return findNextWeeklyOccurrence(config.days, hour, minute);
+  }
+  if (config.type === 'MONTHLY') {
+    return findNextMonthlyOccurrence(config.day, hour, minute);
+  }
+  return null;
+}
+
+/**
+ * Move a recurring schedule on to its next occurrence after now (not needed for one-off
+ * snoozes), and make sure that occurrence is stored and has an alarm.
+ */
+async function scheduleNextRecurrence(recurringId) {
+  try {
+    const result = await chrome.storage.local.get(recurringId);
+    const recurringInfo = result[recurringId];
+    if (!recurringInfo || !recurringInfo.config) {
+      console.log(`recurring schedule ${recurringId} no longer exists.`);
+      return; // the recurring schedule has been deleted
+    }
+
+    const nextOccurrence = findNextOccurrence(recurringInfo.config);
+    if (!nextOccurrence) {
+      console.error('failed to calculate next occurrence for', recurringId);
+      return;
+    }
+
+    recurringInfo.nextOccurrence = nextOccurrence.getTime();
+    await chrome.storage.local.set({ [recurringId]: recurringInfo });
+    await ensureOnePendingOccurrence(recurringId, recurringInfo);
+  } catch (error) {
+    console.error('error scheduling next occurrence of recurring snooze:', error);
+  }
+}
+
+/**
+ * Make sure a recurring schedule has exactly 1 pending occurrence: a snoozed tab entry
+ * at the schedule's nextOccurrence, with an alarm. Any other entries for the schedule
+ * (duplicates, or occurrences that older versions skipped and left behind) are removed
+ * along with their alarms.
+ */
+async function ensureOnePendingOccurrence(recurringId, recurringInfo) {
+  const next = recurringInfo.nextOccurrence;
+  const allItems = await chrome.storage.local.get(null);
+
+  const occurrenceIds = Object.keys(allItems)
+    .filter((key) => key.startsWith(SNOOZED_PREFIX) && allItems[key] && allItems[key].recurringId === recurringId)
+    .sort();
+  let pendingId = occurrenceIds.find((key) => allItems[key].reopenAt === next) || null;
+
+  for (const key of occurrenceIds) {
+    if (key !== pendingId) {
+      await chrome.alarms.clear(key).catch(() => {});
+      await chrome.storage.local.remove(key);
+    }
+  }
+
+  if (!pendingId) {
+    pendingId = `${SNOOZED_PREFIX}${crypto.randomUUID()}`;
+    await chrome.storage.local.set({
+      [pendingId]: {
+        url: recurringInfo.url,
+        title: recurringInfo.title,
+        reopenAt: next,
+        recurringId: recurringId
+      }
+    });
+  }
+
+  const alarm = await chrome.alarms.get(pendingId);
+  if (!alarm) {
+    await chrome.alarms.create(pendingId, { when: next });
+  }
+}
+
+/**
+ * Claim a snoozed tab so it can be opened only once.
  * Clear pending alarm for the id (if applicable) and remove the entry in local storage before returning it.
  * If the entry were already removed, return null (another path claimed it).
  */
@@ -132,16 +176,14 @@ async function claimSnoozeOnce(snoozeId) {
 }
 
 /**
- * Rehydrate alarms and catch up on missed/overdue snoozes.
- * Ensure 1-off snoozes open at most once and recurring schedules have
- * exactly 1 pending occurrence.
+ * Runs when Chrome starts and when the extension is installed or updated.
+ * Alarms aren't guaranteed to survive restarts and updates, so recreate missing ones,
+ * and catch up on snoozes that came due while Chrome was closed:
+ *   - each overdue one-off snooze opens once
+ *   - each recurring schedule whose occurrence was missed opens once (even if several
+ *     were missed) and moves on to its next occurrence
+ * Afterwards every recurring schedule has exactly 1 pending occurrence.
  */
-const SNOOZED_PREFIX   = 'snoozedTab_';
-const RECURRING_PREFIX = 'recurringSnooze_';
-
-chrome.runtime.onStartup.addListener(rehydrateAlarmsAndCatchUp);
-chrome.runtime.onInstalled.addListener(() => rehydrateAlarmsAndCatchUp());
-
 async function rehydrateAlarmsAndCatchUp() {
   try {
     const allItems = await chrome.storage.local.get(null);
@@ -161,14 +203,10 @@ async function rehydrateAlarmsAndCatchUp() {
       }
 
       if (when <= now) {
-        // overdue/missed: atomically claim, then open once
+        // overdue/missed: claim, then open once
         const claimed = await claimSnoozeOnce(key);
         if (claimed && claimed.url) {
-          try {
-            await chrome.tabs.create({ url: claimed.url, active: false });
-          } catch (e) {
-            console.error('open overdue one-off failed', e);
-          }
+          await openTab(claimed.url);
         }
       } else {
         // future: ensure alarm still exists
@@ -179,69 +217,35 @@ async function rehydrateAlarmsAndCatchUp() {
       }
     }
 
-    // 2. for recurring schedules, ensure next occurrence and its alarm exist, and dedupe if needed
-    for (const [recKey, recVal] of Object.entries(allItems)) {
+    // 2. recurring schedules
+    for (const [recKey, recurring] of Object.entries(allItems)) {
       if (!recKey.startsWith(RECURRING_PREFIX)) continue;
-      const recurring = recVal;
       if (!recurring || !recurring.config) continue;
 
-      const { config } = recurring;
-      const [hour, minute] = config.time.split(':').map(Number);
-
-      // recompute nextOccurrence if missing or in the past
-      let next = recurring.nextOccurrence;
-      if (!next || next <= now) {
-        const nextDate =
-          config.type === 'WEEKLY'
-            ? findNextWeeklyOccurrence(config.days, hour, minute)
-            : findNextMonthlyOccurrence(config.day, hour, minute);
-
-        if (!nextDate) {
-          console.error('failed to compute next occurrence for', recKey);
-          continue;
-        }
-        next = nextDate.getTime();
-        recurring.nextOccurrence = next;
-        await chrome.storage.local.set({ [recKey]: recurring });
+      const isDue = !recurring.nextOccurrence || recurring.nextOccurrence <= now;
+      if (!isDue) {
+        // nothing missed. This also removes leftovers from occurrences older versions skipped
+        await ensureOnePendingOccurrence(recKey, recurring);
+        continue;
       }
 
-      // find any existing snoozes for (recurringId, reopenAt)
-      const candidates = [];
-      for (const [k, v] of Object.entries(allItems)) {
-        if (k.startsWith(SNOOZED_PREFIX) && v.recurringId === recKey && v.reopenAt === next) {
-          candidates.push([k, v]);
+      // the current occurrence came due while Chrome was closed: open the tab once,
+      // even if several occurrences were missed, then move on to the next occurrence
+      const overdueIds = Object.keys(allItems).filter((key) =>
+        key.startsWith(SNOOZED_PREFIX) &&
+        allItems[key] &&
+        allItems[key].recurringId === recKey &&
+        allItems[key].reopenAt <= now
+      );
+      let reopened = false;
+      for (const key of overdueIds) {
+        const claimed = await claimSnoozeOnce(key);
+        if (!reopened && claimed && claimed.url) {
+          await openTab(claimed.url);
+          reopened = true;
         }
       }
-
-      let matchingSnoozeId = null;
-
-      if (candidates.length > 0) {
-        // remove duplicates to prevent duplicates opens
-        candidates.sort((a, b) => a[0].localeCompare(b[0]));
-        matchingSnoozeId = candidates[0][0];
-        for (let i = 1; i < candidates.length; i++) {
-          const dupKey = candidates[i][0];
-          await chrome.alarms.clear(dupKey).catch(() => {});
-          await chrome.storage.local.remove(dupKey);
-        }
-      } else {
-        // create the occurrence
-        const snoozeId = `snoozedTab_${crypto.randomUUID()}`;
-        const snoozeInfo = {
-          url:   recurring.url,
-          title: recurring.title,
-          reopenAt: next,
-          recurringId: recKey
-        };
-        await chrome.storage.local.set({ [snoozeId]: snoozeInfo });
-        matchingSnoozeId = snoozeId;
-      }
-
-      // ensure its alarm exists
-      const alarm = await chrome.alarms.get(matchingSnoozeId);
-      if (!alarm) {
-        await chrome.alarms.create(matchingSnoozeId, { when: recurring.nextOccurrence });
-      }
+      await scheduleNextRecurrence(recKey);
     }
   } catch (err) {
     console.error('rehydrateAlarmsAndCatchUp failed:', err);
