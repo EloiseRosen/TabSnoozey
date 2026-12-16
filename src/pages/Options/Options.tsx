@@ -91,68 +91,42 @@ const Options: React.FC = () => {
   }, []);
 
   /**
-   * Functionality to delete a recurring snooze.
+   * Ask the background service worker to wake or delete a snooze. It makes every change
+   * to existing snoozes, one at a time, so these buttons can't collide with an alarm
+   * going off or the startup catch-up (which could otherwise, e.g., restore a deleted
+   * recurring snooze).
    */
-  async function handleDeleteRecurring(id: string) {
+  async function requestChange(action: 'wakeOneOff' | 'deleteOneOff' | 'deleteRecurring', id: string) {
     try {
-      // find and remove any pending alarms for this recurring snooze
-      const allItems = await chrome.storage.local.get(null);
-      for (const [key, val] of Object.entries(allItems)) {
-        if (key.startsWith('snoozedTab_') && val.recurringId === id) {
-          // cancel the alarm
-          await chrome.alarms.clear(key).catch(() => {});
-          // remove the associated snoozed tab entry from storage
-          await chrome.storage.local.remove(key);
-        }
+      const response = await chrome.runtime.sendMessage({ action, id });
+      if (!response || !response.ok) {
+        console.error(`${action} failed for`, id);
       }
-      // delete the recurring config
-      await chrome.storage.local.remove(id);
-      
-      // refresh the UI
-      refreshSnoozeLists()
     } catch (error) {
-      console.error('error deleting recurring snooze:', error);
+      console.error(`error requesting ${action}:`, error);
     }
+    refreshSnoozeLists();
   }
 
   /**
-   * Functionality to wake up a tab immediately. Oopen the tab, remove it from storage, 
-   * and re-fetch the list of snoozed tabs.
+   * Delete a recurring snooze, along with its pending occurrence and alarm.
    */
-  async function handleWakeNowOneOff(id: string) {
-    try {
-      await chrome.alarms.clear(id).catch(() => { /* alarm may not exist, ignore */ });
+  function handleDeleteRecurring(id: string) {
+    return requestChange('deleteRecurring', id);
+  }
 
-      const tab = sleepingTabsList.find(t => t.id === id);
-      if (!tab) {
-        console.error('tab not found. id:', id);
-        return;
-      }
-
-      // open the tab
-      await chrome.tabs.create({ url: tab.url });
-
-      // remove the tab from storage
-      await chrome.storage.local.remove(id);
-
-      // update the list of snoozed tabs
-      refreshSnoozeLists();
-    } catch (error) {
-      console.error('error waking tab:', error);
-    }
+  /**
+   * Wake up a tab immediately: open it and remove the snooze.
+   */
+  function handleWakeNowOneOff(id: string) {
+    return requestChange('wakeOneOff', id);
   }
 
   /**
    * Delete a non-recurring snoozed tab.
    */
-  async function handleDeleteOneOff(id: string) {
-    try {
-      await chrome.alarms.clear(id).catch(() => { /* alarm may not exist, ignore */ });
-      await chrome.storage.local.remove(id);
-      refreshSnoozeLists();
-    } catch (error) {
-      console.error('error deleting snooze:', error);
-    }
+  function handleDeleteOneOff(id: string) {
+    return requestChange('deleteOneOff', id);
   }
 
   /**
