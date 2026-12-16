@@ -16,7 +16,7 @@ for (var entryName in config.entry) {
   if (excludeEntriesToHotReload.indexOf(entryName) === -1) {
     config.entry[entryName] = [
       'webpack/hot/dev-server',
-      `webpack-dev-server/client?hot=true&hostname=localhost&port=${env.PORT}`,
+      `webpack-dev-server/client/index.js?hot=true&hostname=localhost&port=${env.PORT}`,
     ].concat(config.entry[entryName]);
   }
 }
@@ -27,13 +27,8 @@ var compiler = webpack(config);
 
 var server = new WebpackDevServer(
   {
-    https: false,
     hot: true,
     liveReload: false,
-    client: {
-      webSocketTransport: 'sockjs',
-    },
-    webSocketServer: 'sockjs',
     host: 'localhost',
     port: env.PORT,
     static: {
@@ -43,10 +38,9 @@ var server = new WebpackDevServer(
       publicPath: `http://localhost:${env.PORT}/`,
       writeToDisk: true,
     },
-    headers: {
-      'Access-Control-Allow-Origin': '*',
-    },
-    allowedHosts: 'all',
+    // Only localhost and extension pages may use this server (the defaults).
+    // Don't add `allowedHosts: 'all'` or an `Access-Control-Allow-Origin: *`
+    // header: either would let any website you visit read from it.
   },
   compiler
 );
