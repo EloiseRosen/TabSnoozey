@@ -145,11 +145,15 @@ async function wakeOneOff(id, state, active = false) {
 }
 
 /**
- * Bring a recurring schedule up to date. If its occurrence is due, open the tab once (even if
- * Chrome was closed through several occurrences) and move the schedule on to its next
- * occurrence. Then make sure it has exactly 1 pending occurrence, with an alarm; anything
- * else stored for it (duplicates, or occurrences older versions skipped and left behind) is
- * removed without being opened.
+ * Bring a recurring schedule up to date. If it is due, open the tab once (even if Chrome was
+ * closed through several occurrences) and move the schedule on to its next occurrence. Then
+ * make sure it has exactly 1 pending occurrence, with an alarm; anything else stored for it
+ * (duplicates, or occurrences older versions skipped and left behind) is removed without
+ * being opened.
+ *
+ * Whether a due schedule opens depends only on the schedule, not on its pending occurrence
+ * still being stored: that entry may never have been saved (a failed write, or the popup
+ * closing between its two writes), and the reminder must not be skipped silently because of it.
  */
 async function updateRecurring(recurringId, state, now) {
   const recurring = state.items[recurringId];
@@ -161,12 +165,11 @@ async function updateRecurring(recurringId, state, now) {
     return;
   }
 
-  if (!recurring.nextOccurrence || recurring.nextOccurrence <= now) {
-    const isWaiting = occurrenceIdsOf(state.items, recurringId).some((id) => {
-      const reopenAt = state.items[id].reopenAt;
-      return reopenAt <= now && (!recurring.nextOccurrence || reopenAt === recurring.nextOccurrence);
-    });
-    if (isWaiting && !(await openTab(recurring.url))) {
+  const hasTime = Boolean(recurring.nextOccurrence);
+  if (!hasTime || recurring.nextOccurrence <= now) {
+    // (a schedule saved without a time only opens if one of its occurrences is overdue)
+    const isDue = hasTime || occurrenceIdsOf(state.items, recurringId).some((id) => state.items[id].reopenAt <= now);
+    if (isDue && !(await openTab(recurring.url))) {
       return; // leave the schedule due, so the next checkup tries again
     }
 
@@ -175,29 +178,45 @@ async function updateRecurring(recurringId, state, now) {
       console.error('failed to calculate next occurrence for', recurringId);
       return;
     }
-    const updated = { ...recurring, nextOccurrence: nextOccurrence.getTime() };
-    await chrome.storage.local.set({ [recurringId]: updated });
-    state.items[recurringId] = updated;
+    const next = nextOccurrence.getTime();
+    const updated = { ...recurring, nextOccurrence: next };
+    // Save the schedule's new time together with its pending occurrence, in one write (all or
+    // nothing), so the schedule never moves on without the entry that reopens it. Older
+    // occurrences are removed afterwards, by ensureOnePendingOccurrence.
+    const changes = { [recurringId]: updated };
+    if (!occurrenceIdsOf(state.items, recurringId).some((id) => state.items[id].reopenAt === next)) {
+      changes[`${SNOOZED_PREFIX}${crypto.randomUUID()}`] = newOccurrence(recurringId, updated);
+    }
+    await chrome.storage.local.set(changes);
+    Object.assign(state.items, changes);
   }
 
   await ensureOnePendingOccurrence(recurringId, state);
 }
 
+function newOccurrence(recurringId, recurring) {
+  return { url: recurring.url, title: recurring.title, reopenAt: recurring.nextOccurrence, recurringId };
+}
+
+/**
+ * Make sure the schedule's pending occurrence is stored and has its alarm, and only then
+ * remove any other occurrences stored for it.
+ */
 async function ensureOnePendingOccurrence(recurringId, state) {
   const recurring = state.items[recurringId];
   const next = recurring.nextOccurrence;
   const occurrenceIds = occurrenceIdsOf(state.items, recurringId);
   let pendingId = occurrenceIds.find((id) => state.items[id].reopenAt === next);
 
-  await removeSnoozes(occurrenceIds.filter((id) => id !== pendingId), state);
-
   if (!pendingId) {
     pendingId = `${SNOOZED_PREFIX}${crypto.randomUUID()}`;
-    const occurrence = { url: recurring.url, title: recurring.title, reopenAt: next, recurringId: recurringId };
+    const occurrence = newOccurrence(recurringId, recurring);
     await chrome.storage.local.set({ [pendingId]: occurrence });
     state.items[pendingId] = occurrence;
   }
   await ensureAlarm(pendingId, next, state);
+
+  await removeSnoozes(occurrenceIds.filter((id) => id !== pendingId), state);
 }
 
 /** A snooze's alarm went off. */

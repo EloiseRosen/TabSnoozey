@@ -64,9 +64,18 @@ function seededRandom(seed) {
  *   windows: number of open browser windows (0 = Chrome running with no window, as on a Mac)
  *   openFails: tabs.create and windows.create both fail
  *   failOnce: { [method]: true } makes the next call to that storage method throw, e.g. { remove: true }
+ *   failWriteAt: k makes the k-th write (storage set/remove, alarm create/clear; counting from 1) throw
+ *   crashAfter: k stops the service worker after k chrome API calls: later calls never complete
+ *   clock: how far (ms) the extension's clock is ahead of real time, e.g. a day later
  */
-function createEnv({ storage = {}, alarms = [], windows = 1, openFails = false, failOnce = {} }, random) {
+function createEnv({ storage = {}, alarms = [], windows = 1, openFails = false, failOnce = {}, failWriteAt, crashAfter, clock = 0 }, random) {
   const env = {
+    clock,
+    now: () => Date.now() + clock,
+    calls: 0,
+    writeAttempts: 0,
+    failWriteAt,
+    crashAfter,
     storage: structuredClone(storage),
     alarms: new Map(alarms.map((a) => [a.name, { ...a }])),
     opened: [], // { url, via: 'tab' | 'window' }
@@ -79,15 +88,23 @@ function createEnv({ storage = {}, alarms = [], windows = 1, openFails = false, 
     errors: [],
     inFlight: 0,
   };
-  const call = async (fn) => {
+  const call = async (fn, { write = false } = {}) => {
     env.inFlight++;
     try {
       await sleep(Math.floor(random() * 4));
-      return fn();
     } finally {
       env.inFlight--;
     }
+    if (env.crashAfter !== undefined && env.calls >= env.crashAfter) {
+      return new Promise(() => {}); // the service worker was stopped
+    }
+    env.calls++;
+    if (write && ++env.writeAttempts === env.failWriteAt) {
+      throw new Error(`simulated failure of write #${env.failWriteAt}`);
+    }
+    return fn();
   };
+  const write = { write: true };
   const maybeFail = (method) => {
     if (env.failOnce[method]) {
       env.failOnce[method] = false;
@@ -110,26 +127,26 @@ function createEnv({ storage = {}, alarms = [], windows = 1, openFails = false, 
         set: (items) => call(() => {
           maybeFail('set');
           env.writes++;
-          Object.assign(env.storage, structuredClone(items));
-        }),
+          Object.assign(env.storage, structuredClone(items)); // all keys or none, as in Chrome
+        }, write),
         remove: (keys) => call(() => {
           maybeFail('remove');
           env.writes++;
           for (const k of [].concat(keys)) delete env.storage[k];
-        }),
+        }, write),
       },
     },
     alarms: {
       create: (name, info) => call(() => {
         env.writes++;
-        env.alarms.set(name, { name, scheduledTime: info.when ?? Date.now() + info.periodInMinutes * MIN, periodInMinutes: info.periodInMinutes });
-      }),
+        env.alarms.set(name, { name, scheduledTime: info.when ?? env.now() + info.periodInMinutes * MIN, periodInMinutes: info.periodInMinutes });
+      }, write),
       get: (name) => call(() => (env.alarms.has(name) ? { ...env.alarms.get(name) } : undefined)),
       getAll: () => call(() => [...env.alarms.values()].map((a) => ({ ...a }))),
       clear: (name) => call(() => {
         env.writes++;
         return env.alarms.delete(name);
-      }),
+      }, write),
       onAlarm: { addListener: (fn) => env.listeners.alarm.push(fn) },
     },
     tabs: {
@@ -154,7 +171,20 @@ function createEnv({ storage = {}, alarms = [], windows = 1, openFails = false, 
     },
   };
 
+  // the extension's clock (Date.now() and new Date()), `clock` ms ahead of real time
+  const RealDate = Date;
+  class ExtensionDate extends RealDate {
+    constructor(...args) {
+      if (args.length) super(...args);
+      else super(RealDate.now() + env.clock);
+    }
+    static now() {
+      return RealDate.now() + env.clock;
+    }
+  }
+
   const sandbox = {
+    Date: ExtensionDate,
     chrome: env.chrome,
     crypto: globalThis.crypto,
     console: { log() {}, info() {}, warn() {}, error: (...args) => env.errors.push(args.map(String).join(' ')) },
@@ -167,12 +197,30 @@ function createEnv({ storage = {}, alarms = [], windows = 1, openFails = false, 
   return env;
 }
 
+/**
+ * Quit Chrome and start it again `advanceMs` later: a fresh service worker on the same
+ * stored data. Alarms are kept (as Chrome usually does) or lost, and any alarm whose time
+ * passed while Chrome was closed goes off at startup.
+ */
+function restartChrome(env, { advanceMs, keepAlarms, random }) {
+  const next = createEnv({
+    storage: env.storage,
+    alarms: keepAlarms ? [...env.alarms.values()] : [],
+    clock: env.clock + advanceMs,
+  }, random);
+  fire.startup(next);
+  for (const alarm of [...next.alarms.values()]) {
+    if (!alarm.periodInMinutes && alarm.scheduledTime <= next.now()) fire.alarm(next, alarm.name);
+  }
+  return next;
+}
+
 // events, delivered the way Chrome delivers them
 const fire = {
   startup: (env) => env.listeners.startup.forEach((fn) => fn()),
   installed: (env) => env.listeners.installed.forEach((fn) => fn({ reason: 'update' })),
   alarm: (env, name) => {
-    const alarm = env.alarms.get(name) || { name, scheduledTime: Date.now() };
+    const alarm = env.alarms.get(name) || { name, scheduledTime: env.now() };
     if (!alarm.periodInMinutes) env.alarms.delete(name); // one-time alarms are removed when they go off
     env.listeners.alarm.forEach((fn) => fn(alarm));
   },
@@ -224,7 +272,7 @@ const openedUrls = (env) => env.opened.map((o) => o.url).sort();
  * time; every snooze alarm has a snoozed tab; and the periodic checkup alarm exists.
  */
 function assertConsistent(env) {
-  const now = Date.now();
+  const now = env.now();
   for (const [id, value] of Object.entries(env.storage)) {
     if (!id.startsWith('recurringSnooze_')) continue;
     const occurrences = Object.values(env.storage).filter((v) => v.recurringId === id);
@@ -385,17 +433,17 @@ scenario("a leftover's stale alarm going off before the startup cleanup doesn't 
   };
 });
 
-scenario("a due schedule whose occurrence was already opened (only an old leftover remains) isn't opened again", () => {
+scenario('a due schedule opens even if its pending occurrence was never stored', () => {
   const T = floorToMinute(Date.now() - 3 * 3600e3);
   return {
     storage: {
       recurringSnooze_R: schedule('https://r/', weeklyAt(T), T),
-      snoozedTab_L: occurrence('https://r/', plusDays(T, -7), 'recurringSnooze_R'),
-      recurringSnooze_S: schedule('https://s/', weeklyAt(T), T), // no occurrence left at all
+      snoozedTab_L: occurrence('https://r/', plusDays(T, -7), 'recurringSnooze_R'), // only an older one
+      recurringSnooze_S: schedule('https://s/', weeklyAt(T), T), // none at all (e.g. the popup closed between its two writes)
     },
     act: (env) => fire.startup(env),
     check: (env) => {
-      assert.deepEqual(env.opened, []);
+      assert.deepEqual(openedUrls(env), ['https://r/', 'https://s/']);
       assert.equal(env.storage.recurringSnooze_R.nextOccurrence, plusDays(T, 7));
       assert.equal(env.storage.recurringSnooze_S.nextOccurrence, plusDays(T, 7));
       assertConsistent(env);
@@ -555,6 +603,59 @@ test('startup reads storage once, however many schedules there are', async () =>
 // ---------------------------------------------------------------------------
 // failures: a snooze is never silently lost, and every schedule recovers
 // ---------------------------------------------------------------------------
+
+/**
+ * Codex's case, and every variation of it: a daily snooze goes off on "Wednesday" and its
+ * wake-up is interrupted at some step (the service worker stops, or one write fails). Chrome is
+ * then quit before the next checkup, and reopened after "Thursday's" time. Thursday must
+ * open (once), and the schedule must move on to Friday, whichever step it was interrupted at,
+ * and whether Chrome kept its alarms or not.
+ */
+test('a recurring wake-up interrupted at any step never loses the next occurrence', async () => {
+  const T = floorToMinute(Date.now());
+  const everyDay = { type: 'WEEKLY', days: Array(7).fill(true), time: hhmm(T) };
+  const start = () => ({
+    storage: {
+      recurringSnooze_R: schedule('https://r/', everyDay, T),
+      snoozedTab_O: occurrence('https://r/', T, 'recurringSnooze_R'),
+    },
+    alarms: [{ name: 'snoozedTab_O', scheduledTime: T }, CHECKUP],
+  });
+
+  // how many calls and writes an uninterrupted wake-up makes
+  const clean = createEnv(start(), () => 0);
+  fire.alarm(clean, 'snoozedTab_O');
+  await settle(clean);
+  assert.deepEqual(openedUrls(clean), ['https://r/']);
+  assert.ok(clean.calls >= 5 && clean.writeAttempts >= 3, 'expected a multi-step wake-up');
+
+  const interruptions = [
+    ...Array.from({ length: clean.calls + 1 }, (_, k) => ({ crashAfter: k })),
+    ...Array.from({ length: clean.writeAttempts }, (_, k) => ({ failWriteAt: k + 1 })),
+  ];
+  for (const interruption of interruptions) {
+    for (const keepAlarms of [true, false]) {
+      for (let seed = 1; seed <= 3; seed++) {
+        const label = `${JSON.stringify(interruption)}, ${keepAlarms ? 'alarms kept' : 'alarms lost'}, seed ${seed}`;
+        const wednesday = createEnv({ ...start(), ...interruption }, seededRandom(seed));
+        fire.alarm(wednesday, 'snoozedTab_O');
+        await settle(wednesday);
+        assert.ok(wednesday.opened.length <= 1, `${label}: Wednesday opened more than once`);
+
+        // whatever was stored at the moment of the interruption: the schedule's time is
+        // always matched by an occurrence (it's never moved on without it)
+        const { recurringSnooze_R: r, ...rest } = wednesday.storage;
+        assert.ok(Object.values(rest).some((o) => o.reopenAt === r.nextOccurrence), `${label}: schedule saved without its occurrence`);
+
+        const thursday = restartChrome(wednesday, { advanceMs: DAY + 3600e3, keepAlarms, random: seededRandom(seed) });
+        await settle(thursday);
+        assert.deepEqual(openedUrls(thursday), ['https://r/'], `${label}: Thursday's reminder should open once`);
+        assert.equal(thursday.storage.recurringSnooze_R.nextOccurrence, plusDays(T, 2), `${label}: should move on to Friday`);
+        assertConsistent(thursday);
+      }
+    }
+  }
+});
 
 scenario('no browser window open (Mac): snoozes reopen in a new window', () => {
   const T = floorToMinute(Date.now());
