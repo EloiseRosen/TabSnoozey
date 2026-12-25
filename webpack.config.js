@@ -3,7 +3,6 @@ var webpack = require('webpack'),
   fileSystem = require('fs-extra'),
   env = require('./utils/env'),
   CopyWebpackPlugin = require('copy-webpack-plugin'),
-  HtmlWebpackPlugin = require('html-webpack-plugin'),
   TerserPlugin = require('terser-webpack-plugin');
 
 const ASSET_PATH = process.env.ASSET_PATH || '/';
@@ -75,11 +74,6 @@ var options = {
         exclude: /node_modules/,
       },
       {
-        test: /\.html$/,
-        loader: 'html-loader',
-        exclude: /node_modules/,
-      },
-      {
         test: /\.(ts|tsx)$/,
         exclude: /node_modules/,
         use: [
@@ -118,6 +112,8 @@ var options = {
     new webpack.EnvironmentPlugin(['NODE_ENV']),
     new CopyWebpackPlugin({
       patterns: [
+        { from: 'src/pages/Options/index.html', to: 'options.html' },
+        { from: 'src/pages/Popup/index.html', to: 'popup.html' },
         {
           from: 'src/manifest.json',
           to: path.join(__dirname, 'build'),
@@ -152,18 +148,6 @@ var options = {
           force: true,
         },
       ],
-    }),
-    new HtmlWebpackPlugin({
-      template: path.join(__dirname, 'src', 'pages', 'Options', 'index.html'),
-      filename: 'options.html',
-      chunks: ['options'],
-      cache: false,
-    }),
-    new HtmlWebpackPlugin({
-      template: path.join(__dirname, 'src', 'pages', 'Popup', 'index.html'),
-      filename: 'popup.html',
-      chunks: ['popup'],
-      cache: false,
     }),
   ].filter(Boolean),
   infrastructureLogging: {
