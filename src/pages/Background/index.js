@@ -1,5 +1,7 @@
 import { findNextWeeklyOccurrence, findNextMonthlyOccurrence } from  '../../timeUtils'
 
+import { canReopen } from '../../snoozeUrl';
+
 const SNOOZED_PREFIX   = 'snoozedTab_';
 const RECURRING_PREFIX = 'recurringSnooze_';
 
@@ -70,15 +72,16 @@ async function loadState() {
  * instead. Returns whether it opened.
  */
 async function openTab(url, active = false) {
+  if (!canReopen(url)) return false;
   try {
     await chrome.tabs.create({ url, active });
     return true;
-  } catch (tabError) {
+  } catch {
     try {
       await chrome.windows.create({ url, focused: active });
       return true;
-    } catch (windowError) {
-      console.error('could not reopen tab:', url, tabError, windowError);
+    } catch {
+      console.error('Could not reopen snoozed tab');
       return false;
     }
   }

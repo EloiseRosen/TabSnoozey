@@ -1,3 +1,4 @@
+import { canReopen } from '../../../snoozeUrl';
 import React from 'react';
 import deleteIcon from '../../../assets/img/delete.svg';
 import { formatReopenTime, formatRecurringSchedule } from '../formatting';
@@ -29,7 +30,7 @@ const RecurringCard: React.FC<Props> = ({
 }) => (
   <li key={id} className="snoozed-item-card recurring-item">
     <div className="left-side-of-card">
-      <a className="tab-title-link" href={url} target="_blank" rel="noreferrer">
+      <a className="tab-title-link" href={canReopen(url) ? url : undefined} target="_blank" rel="noreferrer">
         {title || url}
       </a>
       <div className="schedule-description">
@@ -41,7 +42,7 @@ const RecurringCard: React.FC<Props> = ({
     </div>
 
     <div className="right-side-of-card">
-      <button className="wake-now-button" onClick={() => onWakeNow(url)}>
+      <button className="wake-now-button" disabled={!canReopen(url)} onClick={() => onWakeNow(url)}>
         Wake Now
       </button>
       <button className="delete-button" onClick={() => onDelete(id)}>

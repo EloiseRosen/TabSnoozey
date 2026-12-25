@@ -1,6 +1,6 @@
 {
   "name": "tab-snoozey",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "A Chrome extension that snoozes tabs, with custom snooze times and recurring snoozes.",
   "repository": {
     "type": "git",

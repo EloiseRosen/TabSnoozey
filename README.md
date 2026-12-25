@@ -40,3 +40,11 @@ This extension is completely open source! Permissions used can be viewed in the 
 ## Support
 If you want to support Tab Snoozey and my other projects, you can donate [here](https://buymeacoffee.com/eloiserosen).
 
+
+### Privacy when snoozing
+
+Tab Snoozey saves the page title and complete address in local extension storage so
+the exact page can reopen. URLs may contain private information. Delete recurring
+snoozes you no longer need. The extension is disabled in Incognito and skips
+non-web pages and URLs containing credentials. Older unsupported entries remain
+visible for deletion.

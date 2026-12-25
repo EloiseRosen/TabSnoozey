@@ -5,7 +5,7 @@ import {
 } from '../../timeUtils';
 
 export const SPECIAL_PAGES_MESSAGE =
-  'Note: Special pages like "chrome-extension://" and "about:" cannot be snoozed.';
+  'Skipped private or unsupported tabs. Only HTTP and HTTPS pages without embedded credentials can be snoozed.';
 
 export const VIEW_MODES = {
   MAIN_MENU: 'MAIN_MENU',

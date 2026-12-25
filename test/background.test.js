@@ -185,6 +185,7 @@ function createEnv({ storage = {}, alarms = [], windows = 1, openFails = false, 
 
   const sandbox = {
     Date: ExtensionDate,
+    URL,
     chrome: env.chrome,
     crypto: globalThis.crypto,
     console: { log() {}, info() {}, warn() {}, error: (...args) => env.errors.push(args.map(String).join(' ')) },
@@ -832,4 +833,28 @@ scenario('requests from anything other than the extension itself are ignored', (
     },
     check: (env, initial) => { assert.deepEqual(env.storage, initial); assert.equal(env.writes, 0); },
   };
+});
+
+test('unsupported entries cannot wake and remain available for deletion', async () => {
+  const now = Date.now();
+  const storage = {
+    snoozedTab_1: oneOff('file:///private/notes', now - MIN),
+    snoozedTab_2: oneOff('https://someone@example.org/', now - MIN),
+    snoozedTab_3: oneOff('about:blank', now - MIN),
+    recurringSnooze_4: schedule('invalid', weeklyAt(now), now - MIN),
+  };
+  const env = createEnv({ storage }, () => 0);
+  fire.startup(env);
+  await settle(env);
+  assert.deepEqual(env.opened, []);
+  assert.deepEqual(env.storage, storage);
+  assert.equal(require('../src/manifest.json').incognito, 'not_allowed');
+});
+
+test('reopen errors omit the saved URL', async () => {
+  const url = 'https://example.org/?private=value';
+  const env = createEnv({ storage: { snoozedTab_X: oneOff(url, Date.now() - MIN) }, openFails: true }, () => 0);
+  fire.startup(env);
+  await settle(env);
+  assert.deepEqual(env.errors, ['Could not reopen snoozed tab']);
 });
