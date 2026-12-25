@@ -1,3 +1,4 @@
+import { canReopen } from '../../snoozeUrl';
 import React, { useState } from 'react';
 import icon from '../../assets/img/icon-128.png';
 import { 
@@ -15,14 +16,6 @@ import {
   VIEW_MODES,
   RECURRING_MODES
 } from './constants';
-
-/**
- * Indicate if URL is a special page that cannot be reopened later.
- */
-function isSpecialPage(url) {
-  return /^(?:about|chrome|chrome-untrusted|chrome-extension|edge|view-source|devtools):/i.test(url);
-}
-
 
 function Popup() {
   const [viewMode, setViewMode] = useState(VIEW_MODES.MAIN_MENU);
@@ -80,7 +73,7 @@ function Popup() {
 
         }
         // check if this is a special URL that can't be reopened
-        if (isSpecialPage(tab.url)) {
+        if (tab.incognito || !canReopen(tab.url)) {
           hasSkippedTabs = true;
           continue;
         }
@@ -191,7 +184,7 @@ function Popup() {
           continue;
         }
 
-        if (isSpecialPage(tab.url)) {
+        if (tab.incognito || !canReopen(tab.url)) {
           hasSkippedTabs = true;
           continue;
         }

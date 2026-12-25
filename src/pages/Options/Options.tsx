@@ -1,3 +1,4 @@
+import { canReopen } from '../../snoozeUrl';
 import React, { useEffect, useState } from 'react';
 import OneOffCard from './components/OneOffCard';
 import RecurringCard from './components/RecurringCard';
@@ -133,10 +134,11 @@ const Options: React.FC = () => {
    * Open URL immediately without altering storage, for "wake now" functionality in recurring schedules.
    */
   async function handleOpenRecurring(url: string) {
+    if (!canReopen(url)) return;
     try {
       await chrome.tabs.create({ url });
-    } catch (error) {
-      console.error('error opening recurring tab:', error);
+    } catch {
+      console.error('Could not open recurring tab');
     }
   }
 

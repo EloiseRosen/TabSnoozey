@@ -1,3 +1,4 @@
+import { canReopen } from '../../../snoozeUrl';
 import React from 'react';
 import deleteIcon from '../../../assets/img/delete.svg';
 import { formatReopenTime } from '../formatting';
@@ -27,14 +28,14 @@ const OneOffCard: React.FC<Props> = ({
 }) => (
   <li key={id} className="snoozed-item-card">
     <div className="left-side-of-card">
-      <a className="tab-title-link" href={url} target="_blank" rel="noreferrer">
+      <a className="tab-title-link" href={canReopen(url) ? url : undefined} target="_blank" rel="noreferrer">
         {title || url}
       </a>
       <div className="wake-time-text">{formatReopenTime(reopenAt)}</div>
     </div>
 
     <div className="right-side-of-card">
-      <button className="wake-now-button" onClick={() => onWakeNow(id)}>
+      <button className="wake-now-button" disabled={!canReopen(url)} onClick={() => onWakeNow(id)}>
         Wake Now
       </button>
       <button className="delete-button" onClick={() => onDelete(id)}>
